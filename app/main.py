@@ -325,6 +325,20 @@ JOBS: dict = {}
 _import_lock = threading.Lock()                                       # one bulk load at a time
 
 
+def ensure_schema():
+    """Create the database/table if missing (idempotent). Runs at startup and before every load."""
+    text = "\n".join(l for l in (SQL_DIR / "schema.sql").read_text().splitlines() if not l.strip().startswith("--"))
+    for stmt in [x.strip() for x in text.split(";") if x.strip()]:
+        db.command(stmt)
+
+
+def _err(e: Exception) -> str:
+    """Most useful single line of an exception (ClickHouse buries the real reason below the first line)."""
+    lines = [l.strip() for l in str(e).splitlines() if l.strip()]
+    pick = next((l for l in lines if "DB::Exception" in l or l.startswith("Code:")), lines[0] if lines else "failed")
+    return pick[:400]
+
+
 def _import_sql(filename: str) -> str:
     """Reuse sql/import.sql (same parser as scripts/import.sh) for a single uploaded file."""
     sql = "\n".join(l for l in (SQL_DIR / "import.sql").read_text().splitlines() if not l.strip().startswith("--"))
@@ -342,6 +356,7 @@ def _run_job(job_id: str, path: Path, optimize: bool):
     try:
         with _import_lock:
             job["state"] = "loading"
+            ensure_schema()
             before = _parts_rows()
             db.command(_import_sql(path.name))
             job["rows_added"] = _parts_rows() - before        # before merging duplicates of re-imported domains
@@ -350,7 +365,7 @@ def _run_job(job_id: str, path: Path, optimize: bool):
                 db.command("OPTIMIZE TABLE records FINAL")
         job["state"] = "done"
     except Exception as e:
-        job["state"], job["error"] = "error", str(e).splitlines()[0][:300]
+        job["state"], job["error"] = "error", _err(e)
     finally:
         job["finished"] = int(time.time())
         path.unlink(missing_ok=True)
@@ -478,28 +493,36 @@ def _run_dm_job(job_id: str, mode: str):
     job = JOBS[job_id]
     token = settings.load().get("dm_token", "")
     prefix = f"dm_{job_id}"
-    zpath = IMPORT_DIR / f"{prefix}.zip"
+    zpath = IMPORT_DIR / f"dm_{mode}.zip"          # fixed name: a failed load can be retried without downloading again
+    part = IMPORT_DIR / f"dm_{mode}.zip.part"
+    ok = False
     try:
         with _import_lock:
             IMPORT_DIR.mkdir(parents=True, exist_ok=True)
-            job["state"] = "downloading"
-            url = f"{DM_BASE}/{token}/dnstxt/{mode}/list/zip/"
-            with httpx.stream("GET", url, follow_redirects=True, timeout=httpx.Timeout(30, read=900)) as r:
-                if r.status_code != 200:
-                    raise RuntimeError(f"domains-monitor answered HTTP {r.status_code}")
-                with open(zpath, "wb") as f:
-                    for chunk in r.iter_bytes(1 << 20):
-                        f.write(chunk)
-                        job["bytes"] += len(chunk)
-            if not zipfile.is_zipfile(zpath):
-                raise RuntimeError("not a zip file - the API said: " + zpath.read_bytes()[:300].decode("utf-8", "replace"))
+            ensure_schema()                         # fail early, before a multi-GB download
+            reuse = zpath.exists() and time.time() - zpath.stat().st_mtime < 86400 and zipfile.is_zipfile(zpath)
+            if reuse:
+                job["bytes"] = zpath.stat().st_size
+                job["note"] = "reusing the file downloaded earlier"
+            else:
+                job["state"] = "downloading"
+                url = f"{DM_BASE}/{token}/dnstxt/{mode}/list/zip/"
+                with httpx.stream("GET", url, follow_redirects=True, timeout=httpx.Timeout(30, read=900)) as r:
+                    if r.status_code != 200:
+                        raise RuntimeError(f"domains-monitor answered HTTP {r.status_code}")
+                    with open(part, "wb") as f:
+                        for chunk in r.iter_bytes(1 << 20):
+                            f.write(chunk)
+                            job["bytes"] += len(chunk)
+                if not zipfile.is_zipfile(part):
+                    raise RuntimeError("not a zip file - the API said: " + part.read_bytes()[:300].decode("utf-8", "replace"))
+                part.replace(zpath)
             job["state"] = "extracting"
             with zipfile.ZipFile(zpath) as z:
                 for i, m in enumerate(m for m in z.infolist() if not m.is_dir()):
                     with z.open(m) as src, open(IMPORT_DIR / f"{prefix}_{i}.txt", "wb") as dst:
                         while chunk := src.read(1 << 20):
                             dst.write(chunk)
-            zpath.unlink(missing_ok=True)
             job["state"] = "loading"
             before = _parts_rows()
             db.command(_import_sql(f"{prefix}_*.txt"))
@@ -507,12 +530,17 @@ def _run_dm_job(job_id: str, mode: str):
             if before > 0:
                 job["state"] = "merging"
                 db.command("OPTIMIZE TABLE records FINAL")
+            ok = True
         job["state"] = "done"
     except Exception as e:
-        job["state"], job["error"] = "error", _scrub(str(e).splitlines()[0][:400] if str(e) else "failed", token)
+        job["state"], job["error"] = "error", _scrub(_err(e), token)
+        if zpath.exists():
+            job["error"] += " (downloaded file kept - click Import again to retry without downloading)"
     finally:
         job["finished"] = int(time.time())
-        zpath.unlink(missing_ok=True)
+        part.unlink(missing_ok=True)
+        if ok:
+            zpath.unlink(missing_ok=True)
         for f in IMPORT_DIR.glob(f"{prefix}_*.txt"):
             f.unlink(missing_ok=True)
         _cache.clear()
@@ -560,6 +588,16 @@ def _scheduler():
             pass
 
 
+def _init_schema():
+    for _ in range(60):
+        try:
+            ensure_schema()
+            return
+        except Exception:
+            time.sleep(5)
+
+
 @app.on_event("startup")
-def _start_scheduler():
+def _start_background():
+    threading.Thread(target=_init_schema, daemon=True).start()
     threading.Thread(target=_scheduler, daemon=True).start()

@@ -362,6 +362,7 @@ async function refreshJobs() {
     const d = document.createElement('div'); d.style.cssText = 'padding:6px 0;border-bottom:1px solid var(--line)';
     const running = !['done', 'error'].includes(j.state);
     let t = `${j.file} \u2014 ${j.state}` + (j.bytes ? ` \u2014 ${mb(j.bytes)}` : '') + (j.rows_added !== undefined ? ` \u2014 ${fmt(j.rows_added)} rows added` : '');
+    if (j.note) t += ' \u2014 ' + j.note;
     if (j.error) t += ' \u2014 ' + j.error;
     d.textContent = t; if (j.state === 'error') d.className = 'err'; if (j.state === 'done') d.style.color = 'var(--ok)';
     box.appendChild(d);

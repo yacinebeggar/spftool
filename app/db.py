@@ -41,7 +41,9 @@ def rows(sql: str, params: dict):
         msg = str(e)
         if "TIMEOUT_EXCEEDED" in msg:
             raise HTTPException(408, "query took longer than 120 s - add more filters")
-        raise HTTPException(400, msg.splitlines()[0][:300] if msg else "query failed")
+        lines = [l.strip() for l in msg.splitlines() if l.strip()]
+        pick = next((l for l in lines if "DB::Exception" in l or l.startswith("Code:")), lines[0] if lines else "query failed")
+        raise HTTPException(400, pick[:300])
     return r.column_names, [list(x) for x in r.result_rows]
 
 

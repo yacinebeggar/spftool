@@ -11,11 +11,12 @@ ZIP = io.BytesIO()
 with zipfile.ZipFile(ZIP, "w") as z:
     z.writestr("part1.txt", "".join(f'd{i}.com;"v=spf1 include:x{i%3}.net ~all"\nd{i}.com;"other=1"\n' for i in range(300)))
     z.writestr("part2.txt", "".join(f'e{i}.org\tTXT\t"v=spf1 -all"\n' for i in range(200)))
+HITS = []
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
         if self.path == f"/{TOKEN}/dnstxt/full/list/zip/" or self.path == f"/{TOKEN}/dnstxt/dailyupdate/list/zip/":
-            body = ZIP.getvalue(); self.send_response(200); self.end_headers(); self.wfile.write(body)
+            HITS.append(self.path); body = ZIP.getvalue(); self.send_response(200); self.end_headers(); self.wfile.write(body)
         elif self.path.startswith(f"/{TOKEN}/dnstxt/weeklyupdate"):   # 200 but not a zip: API-level error text
             self.send_response(200); self.end_headers(); self.wfile.write(f"error: plan does not allow this, token {TOKEN}".encode())
         else:
@@ -73,6 +74,32 @@ c.post("/api/settings", headers=H1, json={"dm_token": "WRONGTOKEN99"})
 j = wait(c.post("/api/dm/import", headers=H1, json={"mode": "full"}).json()["id"], H1)
 check("wrong token -> readable error", j["state"] == "error" and "403" in j["error"], j["error"])
 check("job list has no secrets", TOKEN not in c.get("/api/jobs", headers=H1).text and "WRONGTOKEN99" not in c.get("/api/jobs", headers=H1).text)
+
+
+# ---- table missing (the bug seen in production): the app must create it by itself
+c.post("/api/settings", headers=H1, json={"dm_token": TOKEN})
+S.query("DROP TABLE spf.records")
+j = wait(c.post("/api/dm/import", headers=H1, json={"mode": "full"}).json()["id"], H1)
+check("missing table is created automatically", j["state"] == "done" and j["rows_added"] == 500, str(j))
+S.query("DROP TABLE spf.records")
+r = c.post("/api/upload?name=x.txt", headers=H1, content=b'a.com;"v=spf1 -all"\n'); j = wait(r.json()["id"], H1)
+check("plain upload also creates the table", j["state"] == "done" and j["rows_added"] == 1, str(j))
+main.ensure_schema()
+
+# ---- failed load keeps the download; the retry does not download again
+real_cmd = db.command
+def boom(sql, timeout=0):
+    if sql.lstrip().startswith("INSERT"): raise RuntimeError("Code: 241. DB::Exception: Memory limit exceeded (simulated)\nstack trace...")
+    return real_cmd(sql)
+db.command = boom
+hits0 = len(HITS)
+j = wait(c.post("/api/dm/import", headers=H1, json={"mode": "full"}).json()["id"], H1)
+check("load failure shows the real ClickHouse reason", j["state"] == "error" and "Memory limit" in j["error"] and "kept" in j["error"], j["error"])
+check("zip kept after failure", os.path.exists("/tmp/st_imp/dm_full.zip") and len(HITS) == hits0 + 1)
+db.command = real_cmd
+j = wait(c.post("/api/dm/import", headers=H1, json={"mode": "full"}).json()["id"], H1)
+check("retry reuses the download (no new request)", j["state"] == "done" and j.get("note", "").startswith("reusing") and len(HITS) == hits0 + 1, str(j))
+check("zip removed after success", not os.path.exists("/tmp/st_imp/dm_full.zip") and os.listdir("/tmp/st_imp") == [])
 
 # ---- password change
 check("wrong current pw -> 403", c.post("/api/settings", headers=H1, json={"current_password": "nope", "new_password": "longenough-1"}).status_code == 403)
