@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SPF Search</title>
+<link rel="icon" href="data:,">
+<style>
+  :root{--bg:#0f1115;--panel:#171a21;--line:#262b36;--txt:#e6e9ef;--mut:#8b93a5;--acc:#4f8cff;--ok:#2ecc8f;--warn:#f0b429;--bad:#ff5d6c}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.45 system-ui,Segoe UI,Roboto,sans-serif}
+  header{display:flex;align-items:center;gap:16px;padding:12px 20px;border-bottom:1px solid var(--line);background:var(--panel)}
+  header h1{font-size:16px;margin:0;font-weight:600}
+  header .meta{color:var(--mut);margin-left:auto;font-size:13px}
+  nav{display:flex;gap:4px}
+  nav button{background:none;border:0;color:var(--mut);padding:6px 12px;border-radius:6px;cursor:pointer;font:inherit}
+  nav button.on{background:var(--line);color:var(--txt)}
+  main{padding:16px 20px;max-width:1500px;margin:0 auto}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
+  label{display:block;color:var(--mut);font-size:12px;margin-bottom:4px}
+  input,select,textarea{width:100%;background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:7px 9px;font:inherit}
+  textarea{resize:vertical;min-height:62px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px}
+  input:focus,select:focus,textarea:focus{outline:1px solid var(--acc);border-color:var(--acc)}
+  .row{display:flex;gap:8px}
+  .btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center}
+  button.b{background:var(--acc);color:#fff;border:0;border-radius:6px;padding:8px 16px;cursor:pointer;font:inherit;font-weight:600}
+  button.b.sec{background:var(--line);color:var(--txt);font-weight:500}
+  button.b:disabled{opacity:.5;cursor:wait}
+  .status{color:var(--mut);margin-left:6px}
+  .status b{color:var(--txt)}
+  .err{color:var(--bad)}
+  table{width:100%;border-collapse:collapse}
+  th{text-align:left;color:var(--mut);font-weight:500;font-size:12px;padding:6px 8px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--panel)}
+  td{padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+  td.d{white-space:nowrap;font-weight:600}
+  td.s{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:#c4cad8;word-break:break-all;cursor:pointer}
+  td.s.cut{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .tag{display:inline-block;padding:1px 7px;border-radius:10px;font-size:12px;font-weight:600}
+  .t-fail{background:#12362b;color:var(--ok)} .t-soft{background:#3a3114;color:var(--warn)}
+  .t-bad{background:#40181d;color:var(--bad)} .t-none{background:var(--line);color:var(--mut)}
+  .pager{display:flex;gap:8px;align-items:center;margin-top:10px;color:var(--mut)}
+  .hide{display:none}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:14px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+  .card .n{font-size:24px;font-weight:700} .card .l{color:var(--mut);font-size:12px}
+  .bar{height:8px;background:var(--acc);border-radius:4px}
+  small{color:var(--mut)}
+  details summary{cursor:pointer;color:var(--mut);margin-top:10px}
+</style>
+</head>
+<body>
+<header>
+  <h1>SPF Search</h1>
+  <nav>
+    <button data-tab="search" class="on">Search</button>
+    <button data-tab="bulk">Bulk lookup</button>
+    <button data-tab="stats">Stats</button>
+  </nav>
+  <span class="meta" id="total"></span>
+</header>
+
+<main>
+<!-- ================= SEARCH ================= -->
+<section id="tab-search">
+  <div class="panel">
+    <div class="grid">
+      <div>
+        <label>Domain</label>
+        <div class="row">
+          <select id="dmode" style="width:110px">
+            <option value="prefix">starts with</option><option value="exact">exact</option>
+            <option value="suffix">ends with</option><option value="contains">contains</option>
+          </select>
+          <input id="dq" placeholder="example.com" autocomplete="off">
+        </div>
+      </div>
+      <div><label>include: (SPF includes this host, one per line)</label><textarea id="include" placeholder="sendgrid.net&#10;_spf.google.com"></textarea></div>
+      <div><label>ip4:/ip6: (exact value, one per line)</label><textarea id="ip" placeholder="1.2.3.4&#10;203.0.113.0/24"></textarea></div>
+      <div><label>SPF contains (all of, one per line)</label><textarea id="spf_all" placeholder="mailgun&#10;a:mail."></textarea></div>
+      <div><label>SPF does NOT contain</label><textarea id="spf_not" placeholder="sendgrid"></textarea></div>
+      <div>
+        <label>Policy (final "all")</label>
+        <select id="policy"><option value="">any</option><option value="-all">-all (fail)</option><option value="~all">~all (softfail)</option>
+          <option value="?all">?all (neutral)</option><option value="+all">+all (pass everything)</option>
+          <option value="redirect">redirect=</option><option value="none">no "all"</option></select>
+        <div class="row" style="margin-top:8px">
+          <input id="tld" placeholder="TLD (com, de, ma)">
+          <input id="min_lookups" type="number" min="0" placeholder="min DNS" title="minimum DNS lookups in the SPF (limit is 10)">
+          <input id="max_lookups" type="number" min="0" placeholder="max DNS" title="maximum DNS lookups in the SPF">
+        </div>
+      </div>
+    </div>
+    <details><summary>Advanced</summary>
+      <div class="grid" style="margin-top:8px">
+        <div><label>Regex on SPF (RE2 syntax)</label><input id="regex" placeholder="ip4:10\.\d+\.\d+\.\d+"></div>
+        <div><label>Rows per page</label>
+          <select id="limit"><option>50</option><option selected>100</option><option>500</option><option>1000</option><option>5000</option></select></div>
+      </div>
+    </details>
+    <div class="btns">
+      <button class="b" id="go">Search</button>
+      <button class="b sec" id="cnt">Count all matches</button>
+      <button class="b sec" id="exd">Export domains</button>
+      <button class="b sec" id="exc">Export CSV</button>
+      <button class="b sec" id="clr">Clear</button>
+      <span class="status" id="status"></span>
+    </div>
+  </div>
+  <div class="panel" id="resbox" style="display:none;padding:0 0 4px">
+    <div style="max-height:68vh;overflow:auto">
+      <table><thead><tr><th>Domain</th><th>Policy</th><th title="approx. DNS lookups (limit 10)">Lookups</th><th>SPF</th></tr></thead><tbody id="rows"></tbody></table>
+    </div>
+    <div class="pager" style="padding:0 14px 10px">
+      <button class="b sec" id="prev">&larr; Prev</button><button class="b sec" id="next">Next &rarr;</button>
+      <span id="pginfo"></span><small style="margin-left:auto">click an SPF to expand &middot; double-click a domain to copy</small>
+    </div>
+  </div>
+</section>
+
+<!-- ================= BULK ================= -->
+<section id="tab-bulk" class="hide">
+  <div class="panel">
+    <label>Paste domains (one per line, max 20 000)</label>
+    <textarea id="bulkin" style="min-height:160px"></textarea>
+    <div class="btns">
+      <button class="b" id="bgo">Look up</button>
+      <button class="b sec" id="bcsv">Download CSV</button>
+      <button class="b sec" id="bmiss">Download missing</button>
+      <span class="status" id="bstatus"></span>
+    </div>
+  </div>
+  <div class="panel" id="bres" style="display:none;padding:0 0 4px"><div style="max-height:62vh;overflow:auto">
+    <table><thead><tr><th>Domain</th><th>Policy</th><th>Lookups</th><th>SPF</th></tr></thead><tbody id="brows"></tbody></table></div></div>
+</section>
+
+<!-- ================= STATS ================= -->
+<section id="tab-stats" class="hide">
+  <div class="cards" id="cards"></div>
+  <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
+    <div class="panel"><b>Policy</b><div id="pol" style="margin-top:8px"></div></div>
+    <div class="panel"><b>Top TLDs</b><div id="tlds" style="margin-top:8px"></div></div>
+    <div class="panel"><b>Most used include: hosts</b> <small id="incnote"></small><div id="incs" style="margin-top:8px"></div></div>
+  </div>
+</section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const FIELDS = ['dq','dmode','include','ip','spf_all','spf_not','policy','tld','min_lookups','max_lookups','regex'];
+let offset = 0, lastTotal = null;
+
+const fmt = n => Number(n).toLocaleString('en-US');
+function params(extra = {}) {
+  const p = new URLSearchParams();
+  FIELDS.forEach(f => { const v = $(f).value.trim(); if (v) p.set(f, v); });
+  Object.entries(extra).forEach(([k, v]) => p.set(k, v));
+  return p;
+}
+async function api(url, opt) {
+  const r = await fetch(url, opt);
+  if (!r.ok) { let m = r.statusText; try { m = (await r.json()).detail || m; } catch (e) {} throw new Error(m); }
+  return r;
+}
+function tag(policy) {
+  const s = document.createElement('span'); s.textContent = policy;
+  s.className = 'tag ' + ({'-all': 't-fail', '~all': 't-soft', '?all': 't-bad', '+all': 't-bad'}[policy] || 't-none');
+  return s;
+}
+function fillRows(tbody, rows) {
+  tbody.textContent = '';
+  const frag = document.createDocumentFragment();
+  for (const [domain, spf, policy, lookups] of rows) {
+    const tr = document.createElement('tr');
+    const d = document.createElement('td'); d.className = 'd'; d.textContent = domain;
+    d.ondblclick = () => navigator.clipboard && navigator.clipboard.writeText(domain);
+    const p = document.createElement('td'); p.appendChild(tag(policy));
+    const l = document.createElement('td'); l.textContent = lookups; if (lookups > 10) l.className = 'err';
+    const s = document.createElement('td'); s.className = 's cut'; s.textContent = spf;   // textContent: SPF data is untrusted
+    s.onclick = () => s.classList.toggle('cut');
+    tr.append(d, p, l, s); frag.appendChild(tr);
+  }
+  tbody.appendChild(frag);
+}
+
+async function run() {
+  const lim = +$('limit').value;
+  $('go').disabled = true; $('status').className = 'status'; $('status').textContent = 'searching...';
+  try {
+    const j = await (await api('/api/search?' + params({limit: lim, offset}))).json();
+    $('resbox').style.display = ''; fillRows($('rows'), j.rows);
+    const n = j.rows.length;
+    if (offset === 0 && n < lim) lastTotal = n; else if (offset === 0) lastTotal = null;
+    $('status').innerHTML = `<b>${fmt(n)}</b> rows shown &middot; ${j.ms} ms` + (lastTotal !== null ? ` &middot; total <b>${fmt(lastTotal)}</b>` : '');
+    $('pginfo').textContent = n ? `rows ${fmt(offset + 1)} - ${fmt(offset + n)}` : 'no results';
+    $('prev').disabled = offset === 0; $('next').disabled = n < lim;
+  } catch (e) { $('status').className = 'status err'; $('status').textContent = e.message; }
+  $('go').disabled = false;
+}
+$('go').onclick = () => { offset = 0; run(); };
+$('next').onclick = () => { offset += +$('limit').value; run(); };
+$('prev').onclick = () => { offset = Math.max(0, offset - +$('limit').value); run(); };
+document.querySelectorAll('input').forEach(i => i.addEventListener('keydown', e => { if (e.key === 'Enter') $('go').click(); }));
+$('cnt').onclick = async () => {
+  $('cnt').disabled = true; $('status').className = 'status'; $('status').textContent = 'counting...';
+  try { const j = await (await api('/api/count?' + params())).json();
+    $('status').innerHTML = `total <b>${fmt(j.count)}</b> matches &middot; ${j.ms} ms`; }
+  catch (e) { $('status').className = 'status err'; $('status').textContent = e.message; }
+  $('cnt').disabled = false;
+};
+$('exd').onclick = () => { location.href = '/api/export?' + params({fmt: 'domains', limit: 2000000}); };
+$('exc').onclick = () => { location.href = '/api/export?' + params({fmt: 'csv', limit: 2000000}); };
+$('clr').onclick = () => { FIELDS.forEach(f => { if ($(f).tagName === 'SELECT') $(f).selectedIndex = 0; else $(f).value = ''; });
+  $('resbox').style.display = 'none'; $('status').textContent = ''; };
+
+// ---------- bulk
+let bulkRows = [], bulkMissing = [];
+function download(name, text) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], {type: 'text/plain'})); a.download = name; a.click();
+}
+$('bgo').onclick = async () => {
+  const domains = $('bulkin').value.split(/[\s,;]+/).filter(Boolean);
+  $('bgo').disabled = true; $('bstatus').className = 'status'; $('bstatus').textContent = 'looking up...';
+  try {
+    const j = await (await api('/api/lookup', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({domains})})).json();
+    bulkRows = j.rows; bulkMissing = j.missing;
+    $('bres').style.display = ''; fillRows($('brows'), j.rows);
+    $('bstatus').innerHTML = `<b>${fmt(j.rows.length)}</b> found &middot; <b>${fmt(j.missing.length)}</b> not found &middot; ${j.ms} ms`;
+  } catch (e) { $('bstatus').className = 'status err'; $('bstatus').textContent = e.message; }
+  $('bgo').disabled = false;
+};
+const q = s => '"' + String(s).replace(/"/g, '""') + '"';
+$('bcsv').onclick = () => download('spf_lookup.csv', 'domain,policy,lookups,spf\n' + bulkRows.map(r => [r[0], r[2], r[3], q(r[1])].join(',')).join('\n'));
+$('bmiss').onclick = () => download('spf_missing.txt', bulkMissing.join('\n'));
+
+// ---------- stats
+function bars(el, rows, total) {
+  el.textContent = '';
+  const max = Math.max(...rows.map(r => r[1]), 1);
+  for (const [k, v] of rows) {
+    const w = document.createElement('div'); w.style.margin = '5px 0';
+    const t = document.createElement('div'); t.style.cssText = 'display:flex;justify-content:space-between;font-size:13px';
+    const a = document.createElement('span'); a.textContent = k;
+    const b = document.createElement('span'); b.style.color = 'var(--mut)';
+    b.textContent = fmt(v) + (total ? ' (' + (100 * v / total).toFixed(1) + '%)' : '');
+    t.append(a, b);
+    const bar = document.createElement('div'); bar.className = 'bar'; bar.style.width = (100 * v / max) + '%';
+    w.append(t, bar); el.appendChild(w);
+  }
+}
+let statsLoaded = false;
+async function loadStats() {
+  if (statsLoaded) return; statsLoaded = true;
+  const s = await (await api('/api/stats')).json();
+  $('cards').textContent = '';
+  for (const [n, l] of [[fmt(s.rows), 'records'], [(s.bytes / 1e9).toFixed(1) + ' GB', 'on disk']]) {
+    const c = document.createElement('div'); c.className = 'card';
+    c.innerHTML = '<div class="n"></div><div class="l"></div>'; c.firstChild.textContent = n; c.lastChild.textContent = l; $('cards').appendChild(c);
+  }
+  bars($('pol'), s.policy, s.rows); bars($('tlds'), s.tld, s.rows);
+  $('incnote').textContent = '(scanning, may take a few seconds...)';
+  try { const t = await (await api('/api/top-includes?n=40')).json(); bars($('incs'), t.rows, s.rows); $('incnote').textContent = ''; }
+  catch (e) { $('incnote').textContent = e.message; }
+}
+
+// ---------- tabs + header total
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('nav button').forEach(x => x.classList.toggle('on', x === b));
+  ['search', 'bulk', 'stats'].forEach(t => $('tab-' + t).classList.toggle('hide', t !== b.dataset.tab));
+  if (b.dataset.tab === 'stats') loadStats();
+});
+api('/api/stats').then(r => r.json()).then(s => { $('total').textContent = fmt(s.rows) + ' records'; }).catch(() => {});
+</script>
+</body>
+</html>

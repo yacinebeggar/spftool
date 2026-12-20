@@ -1,0 +1,6 @@
+.env
+data/*
+!data/import/
+data/import/*
+!data/import/.gitkeep
+__pycache__/

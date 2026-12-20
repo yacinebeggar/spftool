@@ -1,0 +1,283 @@
+"""SPF Search - fast search over hundreds of millions of (domain, SPF) records.
+
+FastAPI + ClickHouse. All SQL is parameterised (never string-formatted with user input).
+"""
+import asyncio
+import hmac
+import ipaddress
+import os
+import re
+import socket
+import threading
+import time
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel
+
+import db
+
+APP_USER = os.environ.get("APP_USER", "admin")
+APP_PASS = os.environ.get("APP_PASS", "")
+ALLOWED = [h.strip() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()]
+MAX_LIMIT = 10_000
+EXPORT_MAX = int(os.environ.get("EXPORT_MAX", "2000000"))
+STATIC = Path(__file__).parent / "static"
+
+if not APP_PASS:
+    raise SystemExit("APP_PASS is empty - set a password in .env before starting.")
+
+app = FastAPI(title="SPF Search", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+# --------------------------------------------------------------------------- access control
+_allow_cache = {"t": 0.0, "ips": set()}
+_allow_lock = threading.Lock()
+
+
+def _allowed_ips() -> set:
+    """ALLOWED_HOSTS may hold IPs, CIDRs or hostnames (e.g. dynamic DNS names); re-resolved every 60 s."""
+    with _allow_lock:
+        if time.time() - _allow_cache["t"] > 60:
+            nets = set()
+            for h in ALLOWED:
+                try:
+                    nets.add(ipaddress.ip_network(h, strict=False))
+                    continue
+                except ValueError:
+                    pass
+                try:
+                    for info in socket.getaddrinfo(h, None):
+                        nets.add(ipaddress.ip_network(info[4][0]))
+                except OSError:
+                    pass
+            _allow_cache.update(t=time.time(), ips=nets)
+        return _allow_cache["ips"]
+
+
+@app.middleware("http")
+async def guard(request: Request, call_next):
+    if request.url.path == "/healthz":
+        return JSONResponse({"ok": True})
+    if ALLOWED:
+        ip = ipaddress.ip_address(request.client.host)
+        nets = await asyncio.get_running_loop().run_in_executor(None, _allowed_ips)
+        if not any(ip in n for n in nets):
+            return JSONResponse({"detail": "forbidden"}, status_code=403)
+    auth = request.headers.get("authorization", "")
+    ok = False
+    if auth.lower().startswith("basic "):
+        try:
+            import base64
+            user, _, pw = base64.b64decode(auth[6:]).decode().partition(":")
+            ok = hmac.compare_digest(user, APP_USER) & hmac.compare_digest(pw, APP_PASS)
+        except Exception:
+            ok = False
+    if not ok:
+        return JSONResponse({"detail": "unauthorized"}, status_code=401,
+                            headers={"WWW-Authenticate": 'Basic realm="SPF Search"'})
+    return await call_next(request)
+
+
+# --------------------------------------------------------------------------- filters -> SQL
+POLICIES = {"-all", "~all", "?all", "+all", "redirect", "none"}
+
+
+def _lines(s: str):
+    return [x.strip().lower() for x in re.split(r"[\n\r]+", s or "") if x.strip()]
+
+
+def _like_escape(s: str) -> str:
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _clean_domain(s: str) -> str:
+    s = s.strip().lower()
+    s = re.sub(r"^[a-z]+://", "", s)
+    return s.split("/")[0].strip(".")
+
+
+class Filters:
+    """Query-string filters shared by search / count / export."""
+
+    def __init__(self, request: Request):
+        g = request.query_params.get
+        self.dq = g("dq", "")
+        self.dmode = g("dmode", "prefix")
+        self.spf_all = g("spf_all", "")
+        self.spf_not = g("spf_not", "")
+        self.regex = g("regex", "")
+        self.include = g("include", "")
+        self.ip = g("ip", "")
+        self.policy = g("policy", "")
+        self.tld = g("tld", "")
+        self.min_lookups = g("min_lookups", "")
+        self.max_lookups = g("max_lookups", "")
+
+    def build(self):
+        conds, p = [], {}
+        # --- domain
+        if self.dq.strip():
+            if self.dmode == "exact":
+                ds = [_clean_domain(x) for x in re.split(r"[\s,;]+", self.dq) if x.strip()]
+                if len(ds) > 20000:
+                    raise HTTPException(400, "max 20000 domains per exact search")
+                if len(ds) == 1:
+                    conds.append("domain = {d:String}")
+                    p["d"] = ds[0]
+                else:
+                    conds.append("domain IN {ds:Array(String)}")
+                    p["ds"] = ds
+            else:
+                q = _clean_domain(self.dq)
+                if self.dmode == "prefix":
+                    conds.append("domain LIKE {d:String}")
+                    p["d"] = _like_escape(q) + "%"
+                elif self.dmode == "suffix":
+                    conds.append("endsWith(domain, {d:String})")
+                    p["d"] = q
+                elif self.dmode == "contains":
+                    conds.append("position(domain, {d:String}) > 0")
+                    p["d"] = q
+                else:
+                    raise HTTPException(400, "bad dmode")
+        # --- spf text (stored lower-case, so lower-case the needles)
+        for i, t in enumerate(_lines(self.spf_all)[:20]):
+            conds.append(f"position(spf, {{sa{i}:String}}) > 0")
+            p[f"sa{i}"] = t
+        for i, t in enumerate(_lines(self.spf_not)[:20]):
+            conds.append(f"position(spf, {{sn{i}:String}}) = 0")
+            p[f"sn{i}"] = t
+        if self.regex.strip():
+            conds.append("match(spf, {re:String})")
+            p["re"] = self.regex.strip()
+        # --- structured (indexed) columns
+        inc = _lines(self.include)[:20]
+        if inc:
+            conds.append("hasAll(includes, {inc:Array(String)})")
+            p["inc"] = inc
+        ips = _lines(self.ip)[:20]
+        if ips:
+            conds.append("hasAll(ips, {ips:Array(String)})")
+            p["ips"] = ips
+        if self.policy:
+            pol = self.policy if self.policy in POLICIES else None
+            if pol is None:
+                raise HTTPException(400, "bad policy")
+            conds.append("policy = {pol:String}")
+            p["pol"] = pol
+        if self.tld.strip():
+            conds.append("tld = {tld:String}")
+            p["tld"] = self.tld.strip().lower().lstrip(".")
+        for name, col, op in (("min_lookups", "lookups", ">="), ("max_lookups", "lookups", "<=")):
+            v = getattr(self, name)
+            if v.strip():
+                try:
+                    p[name] = int(v)
+                except ValueError:
+                    raise HTTPException(400, f"{name} must be a number")
+                conds.append(f"lookups {op} {{{name}:UInt32}}")
+        return (" AND ".join(conds) or "1"), p
+
+
+# --------------------------------------------------------------------------- endpoints
+@app.get("/")
+def index():
+    return FileResponse(STATIC / "index.html")
+
+
+@app.get("/api/search")
+def search(request: Request, f: Filters = Depends(), limit: int = 100, offset: int = 0):
+    limit = max(1, min(limit, MAX_LIMIT))
+    offset = max(0, offset)
+    where, p = f.build()
+    sql = (f"SELECT domain, spf, policy, lookups FROM records WHERE {where} "
+           f"ORDER BY domain LIMIT {limit} OFFSET {offset}")
+    t = time.time()
+    cols, rows = db.rows(sql, p)
+    return {"columns": cols, "rows": rows, "ms": int((time.time() - t) * 1000),
+            "limit": limit, "offset": offset}
+
+
+@app.get("/api/count")
+def count(request: Request, f: Filters = Depends()):
+    where, p = f.build()
+    t = time.time()
+    _, rows = db.rows(f"SELECT count() FROM records WHERE {where}", p)
+    return {"count": rows[0][0], "ms": int((time.time() - t) * 1000)}
+
+
+@app.get("/api/export")
+def export(request: Request, f: Filters = Depends(), fmt: str = "domains", limit: int = 100_000):
+    limit = max(1, min(limit, EXPORT_MAX))
+    where, p = f.build()
+    if fmt == "domains":
+        sql, ch_fmt, ext = f"SELECT domain FROM records WHERE {where} ORDER BY domain LIMIT {limit}", "TSVRaw", "txt"
+    elif fmt == "csv":
+        sql, ch_fmt, ext = (f"SELECT domain, policy, lookups, spf FROM records WHERE {where} "
+                            f"ORDER BY domain LIMIT {limit}"), "CSVWithNames", "csv"
+    elif fmt == "tsv":
+        sql, ch_fmt, ext = (f"SELECT domain, spf FROM records WHERE {where} "
+                            f"ORDER BY domain LIMIT {limit}"), "TSVRaw", "tsv"
+    else:
+        raise HTTPException(400, "fmt must be domains, csv or tsv")
+    name = f"spf_export_{int(time.time())}.{ext}"
+    return StreamingResponse(db.stream(sql, p, ch_fmt), media_type="text/plain; charset=utf-8",
+                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+class Bulk(BaseModel):
+    domains: list[str]
+
+
+@app.post("/api/lookup")
+def lookup(body: Bulk):
+    ds = list(dict.fromkeys(_clean_domain(d) for d in body.domains if d.strip()))
+    if not ds:
+        raise HTTPException(400, "no domains")
+    if len(ds) > 20000:
+        raise HTTPException(400, "max 20000 domains per lookup")
+    t = time.time()
+    _, rows = db.rows("SELECT domain, spf, policy, lookups FROM records WHERE domain IN {ds:Array(String)} "
+                      "ORDER BY domain", {"ds": ds})
+    found = {r[0] for r in rows}
+    return {"rows": rows, "missing": [d for d in ds if d not in found], "ms": int((time.time() - t) * 1000)}
+
+
+# ---- stats (cached; they scan the whole table)
+_cache: dict = {}
+_cache_lock = threading.Lock()
+
+
+def _cached(key, ttl, fn):
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and time.time() - hit[0] < ttl:
+            return hit[1]
+    val = fn()
+    with _cache_lock:
+        _cache[key] = (time.time(), val)
+    return val
+
+
+@app.get("/api/stats")
+def stats():
+    def compute():
+        _, r = db.rows("SELECT sum(rows), sum(bytes_on_disk) FROM system.parts "
+                       "WHERE database = 'spf' AND table = 'records' AND active", {})
+        _, pol = db.rows("SELECT policy, count() FROM records GROUP BY policy ORDER BY 2 DESC", {})
+        _, tl = db.rows("SELECT tld, count() FROM records GROUP BY tld ORDER BY 2 DESC LIMIT 15", {})
+        return {"rows": int(r[0][0] or 0), "bytes": int(r[0][1] or 0), "policy": pol, "tld": tl}
+    return _cached("stats", 600, compute)
+
+
+@app.get("/api/top-includes")
+def top_includes(n: int = 50):
+    n = max(1, min(n, 200))
+
+    def compute():
+        _, r = db.rows(f"SELECT arrayJoin(includes) AS inc, count() AS c FROM records "
+                       f"GROUP BY inc ORDER BY c DESC LIMIT {n}", {})
+        return {"rows": r}
+    return _cached(f"top{n}", 3600, compute)

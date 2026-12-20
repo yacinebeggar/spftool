@@ -1,0 +1,39 @@
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    container_name: spf-clickhouse
+    restart: unless-stopped
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    environment:
+      CLICKHOUSE_DB: spf
+      CLICKHOUSE_USER: spf
+      CLICKHOUSE_PASSWORD: ${CH_PASSWORD:?set CH_PASSWORD in .env}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - ./data/clickhouse:/var/lib/clickhouse
+      - ./data/import:/var/lib/clickhouse/user_files/import
+      - ./clickhouse/tuning.xml:/etc/clickhouse-server/config.d/tuning.xml:ro
+    # NOT published: only the app container can reach the database.
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8123/ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  app:
+    build: ./app
+    container_name: spf-app
+    restart: unless-stopped
+    depends_on:
+      clickhouse: { condition: service_healthy }
+    environment:
+      APP_USER: ${APP_USER:-admin}
+      APP_PASS: ${APP_PASS:?set APP_PASS in .env}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-}
+      CH_HOST: clickhouse
+      CH_USER: spf
+      CH_PASSWORD: ${CH_PASSWORD}
+      CH_QUERY_MEMORY: ${CH_QUERY_MEMORY:-6442450944}
+    ports:
+      - "${APP_PORT:-8137}:8000"
