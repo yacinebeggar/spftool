@@ -35,5 +35,11 @@ services:
       CH_USER: spf
       CH_PASSWORD: ${CH_PASSWORD}
       CH_QUERY_MEMORY: ${CH_QUERY_MEMORY:-6442450944}
+      IMPORT_DIR: /import
+      CH_IMPORT_PREFIX: import
+      SQL_DIR: /app/sql
+    volumes:
+      - ./data/import:/import
+      - ./sql:/app/sql:ro
     ports:
       - "${APP_PORT:-8137}:8000"

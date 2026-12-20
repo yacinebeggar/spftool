@@ -30,6 +30,27 @@ Drop `.txt` files into `data/import/` and run `./scripts/import.sh file`.
 The loader finds `v=spf1` on each line: the first token before it is the domain, the rest is the SPF.
 Lines without `v=spf1` are skipped, so a full TXT dump works as is. Tweak `sql/import.sql` if your layout differs.
 
+## Upload data via the API
+
+Same login as the web UI (`-u user:password`). Replace host/port with yours.
+
+    # big file (txt or gzip) - streamed, loaded in the background, any size
+    curl -u admin:PASS -X POST --data-binary @dnstxt_full.txt "http://116.202.225.20:8137/api/upload?name=dnstxt_full.txt"
+    gzip -c file.txt | curl -u admin:PASS -X POST --data-binary @- "http://116.202.225.20:8137/api/upload?name=file.txt.gz"
+    #   -> {"id":"ab12cd34ef56","state":"queued",...}
+
+    # progress of the load (state: queued / loading / merging / done / error, rows_added)
+    curl -u admin:PASS http://116.202.225.20:8137/api/upload/ab12cd34ef56
+
+    # small batches as JSON (max 200 000 per call)
+    curl -u admin:PASS -X POST -H 'Content-Type: application/json' \
+         -d '{"records":[{"domain":"example.com","spf":"v=spf1 include:_spf.google.com ~all"}]}' \
+         http://116.202.225.20:8137/api/records
+
+Files use the same line parser as `import.sh` (finds `v=spf1`, first token before it is the domain).
+Add `&optimize=true` to `/api/upload` when re-importing domains that already exist, so old rows are merged away.
+One bulk load runs at a time; others queue. Job status is kept in memory (lost on app restart).
+
 ## What you can search
 
 domain (exact / starts / ends / contains, or paste many), `include:` hosts, `ip4:/ip6:` values,

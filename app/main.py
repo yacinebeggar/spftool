@@ -4,6 +4,8 @@ FastAPI + ClickHouse. All SQL is parameterised (never string-formatted with user
 """
 import asyncio
 import hmac
+import uuid
+import zlib
 import ipaddress
 import os
 import re
@@ -281,3 +283,105 @@ def top_includes(n: int = 50):
                        f"GROUP BY inc ORDER BY c DESC LIMIT {n}", {})
         return {"rows": r}
     return _cached(f"top{n}", 3600, compute)
+
+
+# --------------------------------------------------------------------------- data upload API
+IMPORT_DIR = Path(os.environ.get("IMPORT_DIR", "/import"))            # shared folder (app writes, ClickHouse reads)
+CH_IMPORT_PREFIX = os.environ.get("CH_IMPORT_PREFIX", "import")       # same folder as ClickHouse's file() sees it
+SQL_DIR = Path(os.environ.get("SQL_DIR", Path(__file__).parent / "sql"))
+JOBS: dict = {}
+_import_lock = threading.Lock()                                       # one bulk load at a time
+
+
+def _import_sql(filename: str) -> str:
+    """Reuse sql/import.sql (same parser as scripts/import.sh) for a single uploaded file."""
+    sql = "\n".join(l for l in (SQL_DIR / "import.sql").read_text().splitlines() if not l.strip().startswith("--"))
+    sql = sql.strip().rstrip(";")
+    return sql.replace("'import/*.txt'", f"'{CH_IMPORT_PREFIX}/{filename}'")
+
+
+def _parts_rows() -> int:
+    _, r = db.rows("SELECT sum(rows) FROM system.parts WHERE database = 'spf' AND table = 'records' AND active", {})
+    return int(r[0][0] or 0)
+
+
+def _run_job(job_id: str, path: Path, optimize: bool):
+    job = JOBS[job_id]
+    try:
+        with _import_lock:
+            job["state"] = "loading"
+            before = _parts_rows()
+            db.command(_import_sql(path.name))
+            job["rows_added"] = _parts_rows() - before        # before merging duplicates of re-imported domains
+            if optimize:
+                job["state"] = "merging"
+                db.command("OPTIMIZE TABLE records FINAL")
+        job["state"] = "done"
+    except Exception as e:
+        job["state"], job["error"] = "error", str(e).splitlines()[0][:300]
+    finally:
+        job["finished"] = int(time.time())
+        path.unlink(missing_ok=True)
+        _cache.clear()                                         # stats are stale now
+
+
+@app.post("/api/upload")
+async def upload(request: Request, name: str = "upload.txt", optimize: bool = False):
+    """Stream a file of TXT/SPF lines (plain, or gzip with ?name=x.gz or Content-Encoding: gzip).
+    Returns a job id right away; the load runs in the background - poll GET /api/upload/{id}."""
+    gz = name.lower().endswith(".gz") or request.headers.get("content-encoding", "").lower() == "gzip"
+    IMPORT_DIR.mkdir(parents=True, exist_ok=True)
+    job_id = uuid.uuid4().hex[:12]
+    path = IMPORT_DIR / f"upload_{job_id}.txt"
+    dec = zlib.decompressobj(16 + zlib.MAX_WBITS) if gz else None
+    size = 0
+    try:
+        with open(path, "wb") as f:
+            async for chunk in request.stream():
+                if dec:
+                    chunk = dec.decompress(chunk)
+                size += len(chunk)
+                f.write(chunk)
+            if dec:
+                f.write(dec.flush())
+    except zlib.error:
+        path.unlink(missing_ok=True)
+        raise HTTPException(400, "not a valid gzip stream")
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    if size == 0:
+        path.unlink(missing_ok=True)
+        raise HTTPException(400, "empty body - send the file as the request body (curl --data-binary @file)")
+    JOBS[job_id] = {"id": job_id, "state": "queued", "file": name, "bytes": size, "started": int(time.time())}
+    threading.Thread(target=_run_job, args=(job_id, path, optimize), daemon=True).start()
+    return JOBS[job_id]
+
+
+@app.get("/api/upload/{job_id}")
+def upload_status(job_id: str):
+    if job_id not in JOBS:
+        raise HTTPException(404, "unknown job (jobs are forgotten when the app restarts)")
+    return JOBS[job_id]
+
+
+class Records(BaseModel):
+    records: list[dict]          # [{"domain": "example.com", "spf": "v=spf1 ... ~all"}, ...]
+
+
+@app.post("/api/records")
+def add_records(body: Records):
+    """Small batches as JSON (max 200 000 per call). For big files use /api/upload."""
+    if len(body.records) > 200_000:
+        raise HTTPException(400, "max 200000 records per call - use /api/upload for bigger loads")
+    data, skipped = [], 0
+    for r in body.records:
+        d, s = str(r.get("domain", "")).strip().lower(), str(r.get("spf", "")).strip().lower()
+        if "." in d and s.startswith("v=spf1"):
+            data.append([d, s])
+        else:
+            skipped += 1
+    if data:
+        db.insert(["domain", "spf"], data)
+        _cache.clear()
+    return {"inserted": len(data), "skipped": skipped}

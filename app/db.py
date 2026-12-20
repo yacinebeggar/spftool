@@ -50,3 +50,21 @@ def stream(sql: str, params: dict, fmt: str):
     with client().raw_stream(query=sql, parameters=params, fmt=fmt) as s:
         for chunk in s:
             yield chunk
+
+
+def command(sql: str, timeout: int = 7200):
+    """Long-running statement (bulk INSERT ... SELECT, OPTIMIZE). Own client, no 120 s query limit."""
+    c = clickhouse_connect.get_client(
+        host=os.environ.get("CH_HOST", "clickhouse"), port=int(os.environ.get("CH_PORT", "8123")),
+        username=os.environ.get("CH_USER", "spf"), password=os.environ.get("CH_PASSWORD", ""),
+        database="spf", send_receive_timeout=timeout, autogenerate_session_id=False,
+        settings={"max_execution_time": 0})
+    try:
+        return c.command(sql)
+    finally:
+        c.close()
+
+
+def insert(columns, data):
+    """Insert rows into spf.records (materialized columns are filled in by ClickHouse)."""
+    client().insert("records", data, column_names=columns)
