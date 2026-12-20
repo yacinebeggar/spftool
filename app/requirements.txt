@@ -1,3 +1,4 @@
 fastapi==0.115.*
 uvicorn[standard]==0.32.*
 clickhouse-connect==0.8.*
+httpx==0.27.*

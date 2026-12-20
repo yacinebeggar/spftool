@@ -7,6 +7,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 set -a; source .env; set +a
+# token can also come from the web UI (Settings tab)
+[ -n "${DM_TOKEN:-}" ] || DM_TOKEN=$(sed -n 's/.*"dm_token": *"\([^"]*\)".*/\1/p' data/app/settings.json 2>/dev/null || true)
 MODE="${1:-full}"
 CH() { docker compose exec -T clickhouse clickhouse-client --user spf --password "$CH_PASSWORD" "$@"; }
 
@@ -17,7 +19,7 @@ before=$(CH --query "SELECT count() FROM spf.records")
 
 mkdir -p data/import
 if [ "$MODE" != "file" ]; then
-  [ -n "${DM_TOKEN:-}" ] && [ "$DM_TOKEN" != "your-api-token" ] || { echo "Set DM_TOKEN in .env"; exit 1; }
+  [ -n "${DM_TOKEN:-}" ] && [ "$DM_TOKEN" != "your-api-token" ] || { echo "Set the token in the web UI (Settings) or DM_TOKEN in .env"; exit 1; }
   echo ">> downloading dnstxt/$MODE (this can be many GB) ..."
   curl -fL --retry 5 --retry-delay 10 -C - -o "data/import/dnstxt_$MODE.zip" \
        "https://domains-monitor.com/api/v1/${DM_TOKEN}/dnstxt/${MODE}/list/zip/"

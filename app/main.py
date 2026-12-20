@@ -3,8 +3,11 @@
 FastAPI + ClickHouse. All SQL is parameterised (never string-formatted with user input).
 """
 import asyncio
+import datetime
+import hashlib
 import hmac
 import uuid
+import zipfile
 import zlib
 import ipaddress
 import os
@@ -19,6 +22,8 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 import db
+import httpx
+import settings
 
 APP_USER = os.environ.get("APP_USER", "admin")
 APP_PASS = os.environ.get("APP_PASS", "")
@@ -58,27 +63,54 @@ def _allowed_ips() -> set:
         return _allow_cache["ips"]
 
 
+_ok_cache: dict = {}     # sha256(user:pass) -> expiry  (scrypt is slow, don't redo it on every request)
+_fails: dict = {}        # ip -> [failures, window start]
+
+
+def _verify(user: str, pw: str) -> bool:
+    if not hmac.compare_digest(user.encode(), APP_USER.encode()):
+        return False
+    key = hashlib.sha256(f"{user}:{pw}".encode()).hexdigest()
+    now = time.time()
+    if _ok_cache.get(key, 0) > now:
+        return True
+    stored = settings.load().get("password_hash")          # password changed from the web UI wins over .env
+    ok = settings.check_pw(pw, stored) if stored else hmac.compare_digest(pw.encode(), APP_PASS.encode())
+    if ok:
+        _ok_cache[key] = now + 300
+    return ok
+
+
 @app.middleware("http")
 async def guard(request: Request, call_next):
     if request.url.path == "/healthz":
         return JSONResponse({"ok": True})
+    ip = request.client.host
     if ALLOWED:
-        ip = ipaddress.ip_address(request.client.host)
         nets = await asyncio.get_running_loop().run_in_executor(None, _allowed_ips)
-        if not any(ip in n for n in nets):
+        if not any(ipaddress.ip_address(ip) in n for n in nets):
             return JSONResponse({"detail": "forbidden"}, status_code=403)
+    f = _fails.get(ip)
+    if f and f[0] >= 10 and time.time() - f[1] < 60:       # brute-force throttle
+        return JSONResponse({"detail": "too many failed logins, wait a minute"}, status_code=429)
     auth = request.headers.get("authorization", "")
     ok = False
     if auth.lower().startswith("basic "):
         try:
             import base64
             user, _, pw = base64.b64decode(auth[6:]).decode().partition(":")
-            ok = hmac.compare_digest(user, APP_USER) & hmac.compare_digest(pw, APP_PASS)
+            ok = await asyncio.get_running_loop().run_in_executor(None, _verify, user, pw)
         except Exception:
             ok = False
     if not ok:
+        if auth:
+            f = _fails.get(ip)
+            if not f or time.time() - f[1] >= 60:
+                f = _fails[ip] = [0, time.time()]
+            f[0] += 1
         return JSONResponse({"detail": "unauthorized"}, status_code=401,
                             headers={"WWW-Authenticate": 'Basic realm="SPF Search"'})
+    _fails.pop(ip, None)
     return await call_next(request)
 
 
@@ -385,3 +417,149 @@ def add_records(body: Records):
         db.insert(["domain", "spf"], data)
         _cache.clear()
     return {"inserted": len(data), "skipped": skipped}
+
+
+# --------------------------------------------------------------------------- settings, domains-monitor import
+DM_BASE = os.environ.get("DM_BASE", "https://domains-monitor.com/api/v1")
+DM_MODES = {"full", "dailyupdate", "weeklyupdate"}
+
+
+def _public_settings() -> dict:
+    s = settings.load()
+    tok = s.get("dm_token", "")
+    return {"dm_token_set": bool(tok), "dm_token_hint": ("\u2022" * 6 + tok[-4:]) if tok else "",
+            "password_custom": bool(s.get("password_hash")), "auto_update": bool(s.get("auto_update")),
+            "auto_hour": int(s.get("auto_hour", 5)), "last_auto": s.get("last_auto")}
+
+
+class SettingsIn(BaseModel):
+    dm_token: str | None = None
+    current_password: str | None = None
+    new_password: str | None = None
+    auto_update: bool | None = None
+    auto_hour: int | None = None
+
+
+@app.get("/api/settings")
+def get_settings():
+    return _public_settings()
+
+
+@app.post("/api/settings")
+def set_settings(body: SettingsIn):
+    if body.dm_token is not None:
+        tok = body.dm_token.strip()
+        if tok and not re.fullmatch(r"[\w.\-]{6,200}", tok):
+            raise HTTPException(400, "token looks wrong (letters, digits, - _ . only)")
+        settings.save(dm_token=tok)
+    if body.new_password is not None:
+        if not _verify(APP_USER, body.current_password or ""):
+            raise HTTPException(403, "current password is wrong")
+        if len(body.new_password) < 10:
+            raise HTTPException(400, "new password must be at least 10 characters")
+        settings.save(password_hash=settings.hash_pw(body.new_password))
+        _ok_cache.clear()
+    if body.auto_update is not None:
+        if body.auto_update and not settings.load().get("dm_token"):
+            raise HTTPException(400, "save the domains-monitor token first")
+        settings.save(auto_update=body.auto_update)
+    if body.auto_hour is not None:
+        if not 0 <= body.auto_hour <= 23:
+            raise HTTPException(400, "hour must be 0-23 (UTC)")
+        settings.save(auto_hour=body.auto_hour)
+    return _public_settings()
+
+
+def _scrub(text: str, token: str) -> str:
+    return text.replace(token, "***") if token else text
+
+
+def _run_dm_job(job_id: str, mode: str):
+    job = JOBS[job_id]
+    token = settings.load().get("dm_token", "")
+    prefix = f"dm_{job_id}"
+    zpath = IMPORT_DIR / f"{prefix}.zip"
+    try:
+        with _import_lock:
+            IMPORT_DIR.mkdir(parents=True, exist_ok=True)
+            job["state"] = "downloading"
+            url = f"{DM_BASE}/{token}/dnstxt/{mode}/list/zip/"
+            with httpx.stream("GET", url, follow_redirects=True, timeout=httpx.Timeout(30, read=900)) as r:
+                if r.status_code != 200:
+                    raise RuntimeError(f"domains-monitor answered HTTP {r.status_code}")
+                with open(zpath, "wb") as f:
+                    for chunk in r.iter_bytes(1 << 20):
+                        f.write(chunk)
+                        job["bytes"] += len(chunk)
+            if not zipfile.is_zipfile(zpath):
+                raise RuntimeError("not a zip file - the API said: " + zpath.read_bytes()[:300].decode("utf-8", "replace"))
+            job["state"] = "extracting"
+            with zipfile.ZipFile(zpath) as z:
+                for i, m in enumerate(m for m in z.infolist() if not m.is_dir()):
+                    with z.open(m) as src, open(IMPORT_DIR / f"{prefix}_{i}.txt", "wb") as dst:
+                        while chunk := src.read(1 << 20):
+                            dst.write(chunk)
+            zpath.unlink(missing_ok=True)
+            job["state"] = "loading"
+            before = _parts_rows()
+            db.command(_import_sql(f"{prefix}_*.txt"))
+            job["rows_added"] = _parts_rows() - before
+            if before > 0:
+                job["state"] = "merging"
+                db.command("OPTIMIZE TABLE records FINAL")
+        job["state"] = "done"
+    except Exception as e:
+        job["state"], job["error"] = "error", _scrub(str(e).splitlines()[0][:400] if str(e) else "failed", token)
+    finally:
+        job["finished"] = int(time.time())
+        zpath.unlink(missing_ok=True)
+        for f in IMPORT_DIR.glob(f"{prefix}_*.txt"):
+            f.unlink(missing_ok=True)
+        _cache.clear()
+
+
+def _start_dm_job(mode: str) -> dict:
+    job_id = uuid.uuid4().hex[:12]
+    JOBS[job_id] = {"id": job_id, "state": "queued", "file": f"domains-monitor {mode}", "bytes": 0,
+                    "started": int(time.time())}
+    threading.Thread(target=_run_dm_job, args=(job_id, mode), daemon=True).start()
+    return JOBS[job_id]
+
+
+class DmImport(BaseModel):
+    mode: str = "full"
+
+
+@app.post("/api/dm/import")
+def dm_import(body: DmImport):
+    if body.mode not in DM_MODES:
+        raise HTTPException(400, "mode must be one of " + ", ".join(sorted(DM_MODES)))
+    if not settings.load().get("dm_token"):
+        raise HTTPException(400, "save your domains-monitor token in Settings first")
+    return _start_dm_job(body.mode)
+
+
+@app.get("/api/jobs")
+def list_jobs():
+    return sorted(JOBS.values(), key=lambda j: j["started"], reverse=True)[:10]
+
+
+def _scheduler():
+    """Optional automatic daily update (UTC hour from settings)."""
+    while True:
+        time.sleep(60)
+        try:
+            s = settings.load()
+            if s.get("auto_update") and s.get("dm_token"):
+                now = datetime.datetime.now(datetime.timezone.utc)
+                today = now.date().isoformat()
+                if now.hour >= int(s.get("auto_hour", 5)) and s.get("last_auto") != today:
+                    settings.save(last_auto=today)
+                    _start_dm_job("dailyupdate")
+        except Exception:
+            pass
+
+
+@app.on_event("startup")
+def _start_scheduler():
+    threading.Thread(target=_scheduler, daemon=True).start()

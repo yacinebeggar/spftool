@@ -6,20 +6,25 @@ a small FastAPI app + web UI sits on top. Everything runs in Docker.
 
 ## Deploy on the server (116.202.225.20)
 
-    scp spf-search.tar.gz root@116.202.225.20:/opt/ && ssh root@116.202.225.20
-    cd /opt && tar xzf spf-search.tar.gz && cd spf-search
-    cp .env.example .env && nano .env        # set APP_PASS, CH_PASSWORD, DM_TOKEN (APP_PORT defaults to 8137)
-    ss -ltn | grep :8137                     # must print nothing; if the port is taken pick another in .env
-    docker compose up -d --build
-    ./scripts/import.sh full                 # download + load (long; run inside screen/tmux)
+Needs Docker + git on the server. Repo is private: clone with a read-only token or deploy key.
 
-Open `http://116.202.225.20:<APP_PORT>` and log in with APP_USER / APP_PASS.
-Optional: `ALLOWED_HOSTS=` in `.env` restricts the app to your own IPs / dynamic-DNS names.
-(Don't rely on ufw for this: Docker-published ports bypass it.)
+    git clone https://github.com/yacinebeggar/spftool /opt/spftool
+    cd /opt/spftool && ./scripts/setup.sh
+
+`setup.sh` creates `.env` with random passwords (nothing to edit), picks a free port starting at 8137
+(never 8095), builds and starts everything, and prints the URL and the login.
+Then do the rest in the browser: **Settings** tab -> paste your domains-monitor token -> **Import full dump**
+(or upload a file). Loads run in the background; progress is shown on the same page.
+
+In the web UI you can also: change the login password, switch on an automatic daily update (UTC hour),
+upload `.txt` / `.gz` files. Forgot the password? Delete `data/app/settings.json` -> falls back to `APP_PASS` in `.env`.
+Optional: `ALLOWED_HOSTS=` in `.env` restricts the app to your own IPs / dynamic-DNS names
+(don't rely on ufw: Docker-published ports bypass it). Repeated wrong logins are throttled.
 
 ## Updating
 
-    ./scripts/import.sh dailyupdate          # or via cron, e.g.  0 5 * * *  cd /opt/spf-search && ./scripts/import.sh dailyupdate
+    # easiest: Settings tab -> Import daily update (or tick the automatic daily import)
+    ./scripts/import.sh dailyupdate          # command-line alternative, or via cron, e.g.  0 5 * * *  cd /opt/spf-search && ./scripts/import.sh dailyupdate
 
 Rows are keyed by domain (ReplacingMergeTree): a re-imported domain replaces its old SPF.
 Domains that disappeared from the zone are not removed.

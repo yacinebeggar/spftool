@@ -38,7 +38,9 @@ services:
       IMPORT_DIR: /import
       CH_IMPORT_PREFIX: import
       SQL_DIR: /app/sql
+      SETTINGS_PATH: /data/settings.json
     volumes:
+      - ./data/app:/data
       - ./data/import:/import
       - ./sql:/app/sql:ro
     ports:
