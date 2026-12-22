@@ -6,6 +6,7 @@ import asyncio
 import datetime
 import hashlib
 import hmac
+import json
 import uuid
 import zipfile
 import zlib
@@ -234,12 +235,20 @@ def search(request: Request, f: Filters = Depends(), limit: int = 100, offset: i
             "limit": limit, "offset": offset}
 
 
+_count_slots = threading.Semaphore(3)      # at most 3 full-table counts at once
+
+
 @app.get("/api/count")
 def count(request: Request, f: Filters = Depends()):
     where, p = f.build()
     t = time.time()
-    _, rows = db.rows(f"SELECT count() FROM records WHERE {where}", p)
-    return {"count": rows[0][0], "ms": int((time.time() - t) * 1000)}
+
+    def compute():
+        with _count_slots:
+            _, rows = db.rows(f"SELECT count() FROM records WHERE {where}", p)
+        return rows[0][0]
+    n = _cached("count:" + where + json.dumps(p, sort_keys=True), 300, compute)
+    return {"count": n, "ms": int((time.time() - t) * 1000)}
 
 
 @app.get("/api/export")
@@ -291,6 +300,9 @@ def _cached(key, ttl, fn):
             return hit[1]
     val = fn()
     with _cache_lock:
+        if len(_cache) > 500:                       # keep memory bounded: drop the oldest quarter
+            for k, _ in sorted(_cache.items(), key=lambda kv: kv[1][0])[:125]:
+                del _cache[k]
         _cache[key] = (time.time(), val)
     return val
 

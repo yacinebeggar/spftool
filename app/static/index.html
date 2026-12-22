@@ -101,7 +101,6 @@
     </details>
     <div class="btns">
       <button class="b" id="go">Search</button>
-      <button class="b sec" id="cnt">Count all matches</button>
       <button class="b sec" id="exd">Export domains</button>
       <button class="b sec" id="exc">Export CSV</button>
       <button class="b sec" id="clr">Clear</button>
@@ -109,6 +108,7 @@
     </div>
   </div>
   <div class="panel" id="resbox" style="display:none;padding:0 0 4px">
+    <div id="restotal" style="padding:10px 14px;border-bottom:1px solid var(--line);font-size:15px"></div>
     <div style="max-height:68vh;overflow:auto">
       <table><thead><tr><th>Domain</th><th>Policy</th><th title="approx. DNS lookups (limit 10)">Lookups</th><th>SPF</th></tr></thead><tbody id="rows"></tbody></table>
     </div>
@@ -227,31 +227,54 @@ function fillRows(tbody, rows) {
   tbody.appendChild(frag);
 }
 
+let totalKnown = null, countKey = '', countCtl = null, lastShown = 0;
+function updatePager() {
+  const lim = +$('limit').value, n = lastShown;
+  $('pginfo').textContent = n ? `rows ${fmt(offset + 1)} - ${fmt(offset + n)}` + (totalKnown !== null ? ` of ${fmt(totalKnown)}` : '') : 'no results';
+  $('prev').disabled = offset === 0;
+  $('next').disabled = n < lim || (totalKnown !== null && offset + n >= totalKnown);
+}
+function showTotal(ms) {
+  $('restotal').innerHTML = totalKnown === null ? '<span style="color:var(--mut)">counting all matches...</span>'
+    : `Total: <b>${fmt(totalKnown)}</b> matching domain${totalKnown === 1 ? '' : 's'}` + (ms ? ` <small>(counted in ${ms} ms)</small>` : '');
+  updatePager();
+}
+async function fetchCount(shownRows, lim) {
+  const key = params().toString();
+  if (key === countKey && totalKnown !== null) return showTotal();      // same filters, just paging
+  if (countCtl) countCtl.abort();
+  countKey = key; totalKnown = null;
+  if (offset === 0 && shownRows < lim) { totalKnown = shownRows; return showTotal(); }   // everything fit on one page
+  countCtl = new AbortController(); showTotal();
+  try {
+    const j = await (await api('/api/count?' + key, {signal: countCtl.signal})).json();
+    if (key !== countKey) return;
+    totalKnown = j.count; showTotal(j.ms);
+  } catch (e) { if (e.name !== 'AbortError') $('restotal').innerHTML = '<span class="err">count failed: ' + e.message + '</span>'; }
+}
+
+let runSeq = 0;
 async function run() {
-  const lim = +$('limit').value;
+  const lim = +$('limit').value, seq = ++runSeq;
+  if (params().toString() !== countKey) {          // new filters: forget the old total right away
+    totalKnown = null; $('restotal').innerHTML = '<span style="color:var(--mut)">searching...</span>';
+  }
   $('go').disabled = true; $('status').className = 'status'; $('status').textContent = 'searching...';
   try {
     const j = await (await api('/api/search?' + params({limit: lim, offset}))).json();
+    if (seq !== runSeq) return;                     // a newer search/page was started meanwhile: drop this answer
     $('resbox').style.display = ''; fillRows($('rows'), j.rows);
-    const n = j.rows.length;
-    if (offset === 0 && n < lim) lastTotal = n; else if (offset === 0) lastTotal = null;
-    $('status').innerHTML = `<b>${fmt(n)}</b> rows shown &middot; ${j.ms} ms` + (lastTotal !== null ? ` &middot; total <b>${fmt(lastTotal)}</b>` : '');
-    $('pginfo').textContent = n ? `rows ${fmt(offset + 1)} - ${fmt(offset + n)}` : 'no results';
-    $('prev').disabled = offset === 0; $('next').disabled = n < lim;
-  } catch (e) { $('status').className = 'status err'; $('status').textContent = e.message; }
-  $('go').disabled = false;
+    lastShown = j.rows.length;
+    $('status').innerHTML = `<b>${fmt(lastShown)}</b> rows shown &middot; ${j.ms} ms`;
+    updatePager();
+    fetchCount(lastShown, lim);
+  } catch (e) { if (seq === runSeq) { $('status').className = 'status err'; $('status').textContent = e.message; } }
+  if (seq === runSeq) $('go').disabled = false;
 }
 $('go').onclick = () => { offset = 0; run(); };
 $('next').onclick = () => { offset += +$('limit').value; run(); };
 $('prev').onclick = () => { offset = Math.max(0, offset - +$('limit').value); run(); };
 document.querySelectorAll('input').forEach(i => i.addEventListener('keydown', e => { if (e.key === 'Enter') $('go').click(); }));
-$('cnt').onclick = async () => {
-  $('cnt').disabled = true; $('status').className = 'status'; $('status').textContent = 'counting...';
-  try { const j = await (await api('/api/count?' + params())).json();
-    $('status').innerHTML = `total <b>${fmt(j.count)}</b> matches &middot; ${j.ms} ms`; }
-  catch (e) { $('status').className = 'status err'; $('status').textContent = e.message; }
-  $('cnt').disabled = false;
-};
 $('exd').onclick = () => { location.href = '/api/export?' + params({fmt: 'domains', limit: 2000000}); };
 $('exc').onclick = () => { location.href = '/api/export?' + params({fmt: 'csv', limit: 2000000}); };
 $('clr').onclick = () => { FIELDS.forEach(f => { if ($(f).tagName === 'SELECT') $(f).selectedIndex = 0; else $(f).value = ''; });
